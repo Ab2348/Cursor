@@ -1,0 +1,312 @@
+Convenciones globales
+Base URL: /api
+Formato: JSON (application/json; charset=utf-8)
+Fechas: ISO-8601 / RFC3339 en UTC (ej. "2025-12-31T23:59:59Z")
+Autenticación: JWT en cookie access_token (HttpOnly; SameSite=Lax; secure según configuración).
+CSRF: Mutaciones autenticadas deben enviar header X-CSRF-Token con el valor de la cookie csrf_token (obtenida en /api/csrf-init).
+Respuestas de error (estándar):
+{ "detail": "mensaje legible", "code": "ERR_CODIGO_INTERNO" }
+Rate limiting: Endpoints sensibles pueden responder 429 Too Many Requests con Retry-After (segundos) y, si se expone, X-RateLimit-\*.
+
+Matriz de permisos (resumen)
+| Endpoint | Método | Auth | CSRF | Rate Limit |
+| --------------------------- | -----: | :--: | :--: | :-------------: |
+| `/account/overview` | GET | ✅ | ❌ | opcional |
+| `/account/profile` | GET | ✅ | ❌ | opcional |
+| `/account/profile` | PATCH | ✅ | ✅ | opcional |
+| `/account/password` | POST | ✅ | ✅ | ✅ (recomendado) |
+| `/subscriptions/my` | GET | ✅ | ❌ | opcional |
+| `/subscriptions/cancel` | POST | ✅ | ✅ | opcional |
+| `/account/recovery/request` | POST | ❌ | ❌ | ✅ (fuerte) |
+| `/account/recovery/confirm` | POST | ❌ | ❌ | ✅ (moderado) |
+
+1. Account Overview
+   GET /api/account/overview
+   Propósito: Devolver, en una sola respuesta, la información principal de la cuenta y el estado de suscripción.
+
+Auth: Requerida (cookie JWT).
+CSRF: No.
+Body: —
+Respuesta 200:
+
+{
+"user": {
+"id": 123,
+"email": "u@x.com",
+"full_name": "Nombre Apellido",
+"is_verified": true,
+"created_at": "2025-08-01T12:00:00Z"
+},
+"subscription": {
+"active": true,
+"end_at": "2025-12-31T23:59:59Z"
+}
+}
+
+Si el usuario no tiene suscripción vigente, subscription es null.
+
+Errores:
+
+401 Unauthorized → { "detail": "authentication required", "code": "ERR_AUTH_REQUIRED" }
+
+Notas: Internamente compone /users/me y la suscripción activa (si existe).
+
+2. Perfil (solo nombre)
+   GET /api/account/profile
+   Propósito: Consultar datos visibles del perfil (sin suscripción).
+   Auth: Requerida.
+   CSRF: No.
+   Body: —
+   Respuesta 200:
+   { "id": 123, "email": "u@x.com", "full_name": "Nombre", "is_verified": true, "created_at": "2025-08-01T12:00:00Z" }
+   Errores:
+
+401 Unauthorized → ERR_AUTH_REQUIRED
+
+PATCH /api/account/profile
+Propósito: Actualizar únicamente full_name.
+Auth: Requerida.
+CSRF: Sí (header X-CSRF-Token).
+Body (JSON):
+{ "full_name": "Nombre Nuevo" }
+
+Validaciones:
+
+Campo opcional; si no se envía, no cambia nada.
+
+Se ignoran silenciosamente campos desconocidos excepto email, que está prohibido.
+
+full_name se valida con las mismas reglas actuales (schemas.UserBase.full_name), con sanitización (trim, normalización).
+
+Respuesta 200:
+{ "id": 123, "email": "u@x.com", "full_name": "Nombre Nuevo", "is_verified": true, "created_at": "2025-08-01T12:00:00Z" }
+Errores:
+
+401 Unauthorized → ERR_AUTH_REQUIRED
+
+403 Forbidden (CSRF ausente/incorrecto) → ERR_CSRF_MISSING
+
+422 Unprocessable Entity si se intenta cambiar email → ERR_EMAIL_CHANGE_NOT_ALLOWED
+
+400 Bad Request si el full_name no cumple validaciones → ERR_VALIDATION
+
+Ejemplo de error 422:
+{ "detail": "email change is not allowed", "code": "ERR_EMAIL_CHANGE_NOT_ALLOWED" }
+
+3. Contraseña
+   POST /api/account/password
+   Propósito: Cambiar la contraseña en sesión.
+   Auth: Requerida.
+   CSRF: Sí.
+   Body (JSON):
+   { "current_password": "OldPass123", "new_password": "NewPass123" }
+   Validaciones de new_password:
+
+Longitud 8–128.
+
+Debe contener al menos: 1 mayúscula, 1 minúscula, 1 dígito. (Alineado al validador existente.)
+
+Rechazar si es igual a la contraseña actual.
+
+Efectos:
+
+Verifica current_password (bcrypt).
+
+Actualiza hash; setea password_changed_at=now().
+
+Rotación de sesión: emite nuevo JWT en cookie (mismos flags).
+
+Envía correo de notificación “Tu contraseña cambió”.
+
+Respuesta 200:
+Errores:
+
+401 Unauthorized (no autenticado) → ERR_AUTH_REQUIRED
+
+403 Forbidden (CSRF) → ERR_CSRF_MISSING
+
+401 Unauthorized (current incorrecta) → ERR_BAD_CREDENTIALS
+
+400 Bad Request (política no cumple o igual que la actual) → ERR_PASSWORD_POLICY
+
+429 Too Many Requests → ERR_RATE_LIMITED
+
+Cabeceras posibles:
+
+Set-Cookie: access_token=...; HttpOnly; ... (rotación)
+
+4. Suscripción (reuso)
+   GET /api/subscriptions/my
+   Propósito: Consultar suscripción vigente.
+   Auth: Requerida.
+   CSRF: No.
+   Respuesta 200 (ejemplo):
+   { "active": true, "end_at": "2025-12-31T23:59:59Z" }
+
+Respuesta 404 si no hay suscripción vigente:
+{ "detail": "no active subscription", "code": "ERR_SUBSCRIPTION_NOT_FOUND" }
+Errores:
+
+401 Unauthorized → ERR_AUTH_REQUIRED
+
+POST /api/subscriptions/cancel
+Propósito: Cancelar la suscripción vigente del usuario.
+Auth: Requerida.
+CSRF: Sí.
+Body: (puede ser vacío) o, si tu contrato actual lo usa, un objeto opcional con motivo:
+{ "motivo": "string opcional" }
+
+Respuesta 200 (ejemplo):
+
+{
+"id": 789,
+"user_id": 123,
+"active": false,
+"cancelled": true,
+"start_at": "2025-06-01T00:00:00Z",
+"end_at": "2025-12-31T23:59:59Z",
+"plan": { "id": 3, "name": "Pro", "duration_days": 180, "price": 49.9 }
+}
+Errores:
+
+401 Unauthorized → ERR_AUTH_REQUIRED
+
+403 Forbidden (CSRF) → ERR_CSRF_MISSING
+
+404 Not Found si no hay suscripción vigente → ERR_SUBSCRIPTION_NOT_FOUND
+
+5. Recuperación de cuenta (olvidé mi contraseña)
+   5.1 Solicitud de recuperación
+   POST /api/account/recovery/request
+   Propósito: Iniciar recuperación de cuenta enviando un enlace de un solo uso por email.
+   Auth: No requerida.
+   CSRF: No.
+   Rate limit recomendado: p.ej. 3/h por IP y 3/h por email.
+
+Body (JSON):
+{ "email": "u@x.com" }
+
+Comportamiento:
+
+Normalizar email; si existe el usuario:
+
+Generar token aleatorio (>= 32 bytes), guardar hash (token_hash), expires_at (TTL recomendado 45 min), request_ip, request_user_agent.
+
+Enviar correo con URL: FRONTEND_BASE_URL/reset-password?token=<raw-token>
+
+Si no existe, no revelar esa información: misma respuesta.
+
+Respuesta 202 (siempre):
+{ "detail": "If the email exists, a link was sent", "code": "OK_RECOVERY_REQUESTED" }
+
+Errores:
+
+429 Too Many Requests → ERR_RATE_LIMITED
+
+5.2 Confirmación de recuperación
+POST /api/account/recovery/confirm
+Propósito: Confirmar el restablecimiento de la contraseña usando el token del correo.
+Auth: No requerida.
+CSRF: No.
+Body (JSON):
+{ "token": "<raw-token>", "new_password": "NewPass123" }
+Validaciones:
+
+Verificar el token: hash coincide, no expirado, no usado.
+
+Validar new_password con la misma política que en cambio en sesión.
+
+Efectos:
+
+Actualiza contraseña del usuario.
+
+Marca el token como usado (used_at=now()).
+
+Invalida otros tokens pendientes del mismo usuario.
+
+No hace login automático (no emite Set-Cookie).
+
+Envía correo de notificación “Tu contraseña fue restablecida”.
+
+Respuesta 200:
+{ "detail": "password reset ok", "code": "OK_PASSWORD_RESET" }
+
+Errores:
+
+400 Bad Request → token inválido / ya usado / expirado → ERR_RECOVERY_TOKEN_INVALID
+
+400 Bad Request → política de contraseña no cumple → ERR_PASSWORD_POLICY
+
+429 Too Many Requests → ERR_RATE_LIMITED
+
+Ejemplo de error por token caducado:
+{ "detail": "recovery token expired or invalid", "code": "ERR_RECOVERY_TOKEN_INVALID" }
+
+6. Esquemas de request/response (referencia)
+   Tipos básicos:
+   ID: entero positivo.
+   Email: string conforme a RFC (validación tipo EmailStr).
+   DateTime: string ISO-8601 (UTC con Z).
+   Bool: true|false.
+
+AccountProfileRead
+{
+id: ID,
+email: Email,
+full_name: string,
+is_verified: boolean,
+created_at: DateTime
+}
+
+AccountProfileUpdate (PATCH)
+{ full_name?: string }
+
+PasswordChangeRequest
+{
+current_password: string, // 1..128
+new_password: string // 8..128; ≥1 mayúscula, ≥1 minúscula, ≥1 dígito
+}
+
+SubscriptionBrief
+{
+user: AccountProfileRead,
+subscription: SubscriptionBrief // puede ser null
+}
+
+AccountOverview
+{
+user: AccountProfileRead,
+subscription: SubscriptionBrief // puede ser null
+}
+
+RecoveryRequest
+{ email: Email }
+
+RecoveryConfirm
+{
+token: string, // raw token recibido por correo
+new_password: string // mismas reglas de PasswordChangeRequest
+}
+
+Error
+{ detail: string, code: string }
+
+7. Reglas transversales y de implementación
+   Campos prohibidos: Ningún endpoint del Panel acepta email para cambios. Si se envía en profile PATCH → 422.
+
+Rotación de sesión: obligatoria tras cambio de contraseña en sesión; no se inicia sesión en recuperación.
+
+Mensajería neutra: recovery/request siempre responde 202 idéntico exista o no el usuario.
+
+Registro/Auditoría (recomendado):
+password_changed, password_reset_requested, password_reset_confirmed (con IP/UA).
+
+TTL de tokens de recuperación: 45 minutos por defecto (configurable).
+
+Idempotencia operativa:
+
+recovery/request → idempotente por diseño (misma 202).
+
+recovery/confirm → token de un solo uso; reintentos con el mismo token devuelven ERR_RECOVERY_TOKEN_INVALID.
+
+Compatibilidad: No se modifica el contrato de /users/me, /subscriptions/my, /subscriptions/cancel ni /token.

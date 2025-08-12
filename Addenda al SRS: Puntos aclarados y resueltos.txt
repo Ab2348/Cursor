@@ -1,0 +1,190 @@
+Addenda al SRS: Puntos aclarados y resueltos
+A) Recuperación vs is_verified
+Decisión: La recuperación de cuenta solo aplica para usuarios con is_verified = true.
+
+/api/account/recovery/request
+
+Si el email existe y is_verified=true → se genera token y se envía correo.
+
+Si el email existe pero is_verified=false → no se envía nada (respuesta 202 neutra).
+
+Si no existe → 202 neutra (como antes).
+
+Motivo: Evita otorgar enlaces a cuentas no confirmadas y alinea el flujo con la verificación vigente del registro (que no tocamos).
+
+Contrato (sin cambio de forma): La respuesta sigue siendo 202 idéntica; solo cambia la lógica interna.
+
+B) Auditoría (especificación operativa)
+Objetivo: Registrar eventos sensibles para trazabilidad, seguridad y soporte.
+
+Tabla account_audit_log (DB):
+
+id (pk), user_id (nullable para eventos no autenticados),
+
+action (enum texto):
+
+password_changed, password_reset_requested, password_reset_confirmed, profile_updated
+
+ip (varchar 45), user_agent (text),
+
+meta (jsonb; detalles: por ejemplo {"reason":"expired"} en errores o el token_id ofuscado),
+
+created_at (timestamp UTC).
+
+Cuándo registrar:
+
+password_reset_requested: al crear el token (si el email existe & verificado).
+
+password_reset_confirmed: al consumir token y cambiar contraseña.
+
+password_changed: al cambiarla en sesión.
+
+profile_updated: al modificar full_name.
+
+Logs estructurados (opcional, recomendado):
+Emitir en JSON a stdout/archivo con los mismos campos para SIEM/observabilidad.
+
+C) Invalidez de sesiones en otros dispositivos (revocación total)
+Problema resuelto: Hoy rotamos solo la cookie actual.
+Decisión: Invalidar todas las sesiones anteriores al cambio de contraseña.
+
+Mecánica mínima (sin estado de servidor extra):
+
+Asegurar que los JWT incluyen iat (issued-at).
+
+En users ya agregamos password_changed_at.
+
+Regla de validación en cada request autenticada: si password_changed_at > iat_del_token, el token es inválido → 401 y pedir re-login.
+
+Ámbito: esto invalida todas las sesiones de cualquier dispositivo emitidas antes del cambio.
+
+Alternativa equivalente (si prefieres versionado): añadir session_version en users y en el JWT; incrementar en cambio de contraseña y comparar en cada request. Elige una (recomendación: password_changed_at + iat por simplicidad).
+
+D) Rate limiting por usuario en /api/account/password
+Decisión: Límite por usuario y por IP (defensa en profundidad).
+
+Clave de usuario: rl:pwd:user:{user_id} ventana deslizante de 1h, máx 5 intentos/h.
+
+Clave de IP: rl:pwd:ip:{ip} ventana 1h, máx 20/h (evita abuso compartido).
+
+Comportamiento: al exceder → 429 con Retry-After (seg).
+
+Implementación esperada: almacén central (p.ej., Redis). La identidad proviene del JWT (ya autenticado). Si el JWT no decodifica → 401 antes de entrar al limitador por usuario.
+
+E) Token de recuperación: formato y almacenamiento (sin UNIQUE en hash)
+Riesgo atendido: UNIQUE(token_hash) puede ser innecesario y te ata a un solo índice sobre el hash.
+Decisión: Evitar UNIQUE sobre el hash; mejorar identificabilidad del token.
+
+Formato del token enviado por email (propuesto):
+<token_id>.<secret>
+
+token_id: UUIDv4 base64url (o hex).
+
+secret: 32 bytes aleatorios base64url.
+
+DB password_reset_tokens:
+
+Guardar id = token_id (pk o unique).
+
+Guardar secret_hash usando hash resistente a GPU (recomendado argon2id o bcrypt con costo alto).
+
+Campos ya definidos: user_id, expires_at, used_at, created_at, request_ip, request_user_agent.
+
+Índices: primario en id y secundarios en (user_id, used_at, expires_at).
+
+Validación en /recovery/confirm:
+
+Parsear token → token_id y secret.
+
+Buscar por id (O(1)).
+
+Verificar secret contra secret_hash y checks de expiración/uso.
+
+Consumir y proceder.
+
+Ventajas: lookup rápido por id, sin UNIQUE en hash, y secreto almacenado de forma fuerte.
+
+F) Manejo de errores en frontend (contratos enriquecidos, sin filtrar información)
+Para mejorar UX sin comprometer seguridad:
+
+F.1 /api/account/recovery/confirm
+Errores refinados:
+
+{
+"detail": "recovery token expired or invalid",
+"code": "ERR_RECOVERY_TOKEN_INVALID",
+"reason": "expired" | "used" | "malformed" | "invalid"
+}
+expired: token válido pero caducó → sugerir UI “Solicitar nuevo enlace” (redirigir a /forgot).
+
+used: ya consumido → mismo CTA.
+
+malformed: token no parseable → mismo CTA.
+
+invalid: token-id no existe o secreto no coincide → mismo CTA.
+
+No revela existencia de usuarios; la razón solo clasifica el estado del token.
+
+F.2 /api/account/recovery/request
+Respuesta siempre 202 (neutra). El frontend siempre muestra “Si tu correo existe, te enviamos un enlace”.
+
+F.3 /api/account/password
+ERR_BAD_CREDENTIALS cuando current_password no coincide.
+
+ERR_PASSWORD_POLICY cuando no cumple política.
+
+ERR_RATE_LIMITED con Retry-After para orientar a reintento.
+
+G) Política para is_verified en UI de recuperación (nota de producto)
+Si un usuario no verificado intenta recuperar, percibirá la misma UX (202).
+
+La vía oficial de activación de cuenta sigue siendo la verificación de correo del registro (que no tocamos).
+
+Si posteriormente verifican el correo, la recuperación funcionará como de costumbre.
+
+H) Notas de seguridad y operación
+Tiempo de vida de token: TTL recomendado 45 min (configurable).
+
+Single-use: al confirmar, marcar used_at y invalidar otros tokens pendientes del mismo usuario.
+
+Rotación de sesión:
+
+En cambio en sesión → emitir nuevo JWT y aplicar regla C para invalidar los anteriores.
+
+En recuperación → no auto-login; pedir login manual (reduce superficie de abuso).
+
+Observabilidad: métricas de:
+
+Éxitos/fallos en recovery/request y recovery/confirm.
+
+Cambios de contraseña (en sesión y por recuperación).
+
+Rate limits disparados (por ruta y causa).
+
+Ajustes puntuales a los contratos (resumen de difs)
+/api/account/recovery/confirm (errores):
+Añadir campo reason con valores: "expired" | "used" | "malformed" | "invalid".
+
+/api/account/password (rate limit):
+
+Límite por usuario: 5/h → 429 + Retry-After.
+
+Límite por IP: 20/h → mismo manejo.
+
+Validación de sesión en cada request (router auth middleware):
+
+Regla: si password_changed_at > iat_del_token → 401 (token inválido).
+
+Alternativa si se adopta versionado: mismatch de session_version.
+
+/api/account/recovery/request (política is_verified):
+
+Solo dispara email si is_verified = true. Respuesta 202 invariable.
+
+DB tokens:
+
+Token emitido como <token_id>.<secret>.
+
+Tabla guarda id=token_id + secret_hash (argon2id/bcrypt).
+
+Quitar UNIQUE(token_hash); usar PRIMARY KEY(id).
