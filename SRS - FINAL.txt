@@ -1,1 +1,450 @@
 SRS - FINAL
+
+## 1. Propósito
+Proveer una capa de backend segura para el Panel de Cuenta que permita a un usuario:
+
+- Consultar un resumen de su cuenta y estado de suscripción.
+- Ver y editar únicamente su nombre completo (`full_name`).
+- Cambiar su contraseña estando autenticado.
+- Recuperar su cuenta mediante un flujo de “olvidé mi contraseña” basado en enlace de un solo uso enviado por email.
+
+El objetivo es consolidar un único SRS final, integrando las decisiones aclaradas en la Addenda y el Mapeo de Contratos como anexo de referencia.
+
+## 2. Alcance
+- Endpoints bajo `/api/account/*` y reutilización de `/api/users/me` y `/api/subscriptions/*`.
+- Validaciones, seguridad (cookies JWT + CSRF), contratos de API y flujos de usuario.
+- Cambios mínimos de modelo para soportar recuperación y auditoría.
+- No se modifica el flujo de verificación de correo del registro existente en frontend.
+
+## 3. Fuera de alcance
+- 2FA, SMS/OTP u otros factores.
+- Módulo de Admin, templates e instancias.
+- Cambios al login base más allá de lo ya existente.
+- Compra/upgrade de suscripciones (solo lectura y cancelación).
+
+## 4. Suposiciones y dependencias
+- Autenticación vigente mediante JWT en cookie y CSRF activo (vía `/api/csrf-init`).
+- Endpoint existente `GET /api/users/me` expone al menos: `id`, `email`, `full_name`, `is_verified`, `created_at`.
+- Suscripciones: `GET /api/subscriptions/my` y `POST /api/subscriptions/cancel` ya disponibles.
+- Infra de email disponible para enviar enlaces de recuperación y notificaciones.
+
+## 5. Actores
+- Usuario autenticado: overview, editar nombre, cambiar contraseña, consultar/cancelar suscripción.
+- Usuario no autenticado: solicita recuperación y confirma cambio de contraseña con el token del correo.
+
+## 6. Requisitos funcionales
+
+### 6.1 Account Overview
+- `GET /api/account/overview`
+- Auth: requerida (cookie JWT). CSRF: no.
+- Devuelve en una sola respuesta: datos del usuario y su suscripción vigente (si existe).
+
+Respuesta 200 (ejemplo):
+```json
+{
+  "user": {
+    "id": 123,
+    "email": "u@x.com",
+    "full_name": "Nombre Apellido",
+    "is_verified": true,
+    "created_at": "2025-08-01T12:00:00Z"
+  },
+  "subscription": {
+    "active": true,
+    "end_at": "2025-12-31T23:59:59Z"
+  }
+}
+```
+Errores:
+- 401 → `ERR_AUTH_REQUIRED`.
+
+### 6.2 Perfil (solo nombre)
+- `GET /api/account/profile` → Auth requerida; CSRF no.
+- `PATCH /api/account/profile` → Auth requerida; CSRF sí.
+- Solo permite cambiar `full_name` con sanitización/validación coherente con el esquema actual.
+- Ignora campos desconocidos excepto `email`, que está prohibido (422).
+
+Errores relevantes:
+- 401 sin sesión → `ERR_AUTH_REQUIRED`.
+- 403 CSRF ausente/incorrecto → `ERR_CSRF_MISSING`.
+- 422 si se intenta cambiar `email` → `ERR_EMAIL_CHANGE_NOT_ALLOWED`.
+- 400 si `full_name` inválido → `ERR_VALIDATION`.
+
+### 6.3 Contraseña (cambio en sesión)
+- `POST /api/account/password`
+- Auth: requerida; CSRF: sí.
+- Body: `{ "current_password": string, "new_password": string }`.
+
+Reglas:
+- Verificar `current_password` (bcrypt) y política de complejidad de `new_password` (8–128; ≥1 mayúscula, ≥1 minúscula, ≥1 dígito; no igual a la actual).
+- Actualizar hash y setear `password_changed_at = now()`.
+- Rotar sesión: emitir nuevo JWT en cookie.
+- Invalidación global de sesiones: en cada request autenticada, si `users.password_changed_at > iat_del_token` → 401 y requiere re-login, invalidando así todas las sesiones previas al cambio, en cualquier dispositivo.
+- Enviar correo de notificación “Tu contraseña cambió”.
+
+Rate limiting (defensa en profundidad):
+- Por usuario: 5/h (`rl:pwd:user:{user_id}`; ventana deslizante 1h).
+- Por IP: 20/h (`rl:pwd:ip:{ip}`; ventana 1h).
+
+Errores:
+- 401 sin sesión → `ERR_AUTH_REQUIRED`.
+- 403 CSRF → `ERR_CSRF_MISSING`.
+- 401 credenciales incorrectas → `ERR_BAD_CREDENTIALS`.
+- 400 política no cumple o nueva igual a la actual → `ERR_PASSWORD_POLICY`.
+- 429 rate limit → `ERR_RATE_LIMITED` con `Retry-After` (segundos).
+
+### 6.4 Suscripción (reuso)
+- `GET /api/subscriptions/my` → 200 con suscripción o 404 si no hay.
+- `POST /api/subscriptions/cancel` → cancela la vigente; Auth requerida; CSRF sí.
+
+### 6.5 Recuperación de cuenta (olvidé mi contraseña)
+
+#### 6.5.1 Solicitud
+- `POST /api/account/recovery/request`
+- Auth: no requerida; CSRF: no.
+- Body: `{ "email": Email }`.
+- Normalizar email.
+- Política `is_verified`: solo dispara email si el usuario existe y `is_verified = true`. Si existe pero no verificado, o si no existe, la respuesta es idéntica (202) y no se envía correo.
+- Token de un solo uso con TTL (45 min por defecto). Formato enviado por email: `<token_id>.<secret>`.
+  - `token_id`: UUIDv4 en base64url o hex (usable como PK/índice).
+  - `secret`: 32 bytes aleatorios base64url.
+- Almacenar en DB: `id = token_id`, `secret_hash` (argon2id recomendado o bcrypt costo alto), `user_id`, `expires_at`, `used_at`, `created_at`, `request_ip`, `request_user_agent`.
+- Enviar correo con URL: `FRONTEND_BASE_URL/reset-password?token=<token>`.
+
+Respuesta 202 (siempre):
+```json
+{ "detail": "If the email exists, a link was sent", "code": "OK_RECOVERY_REQUESTED" }
+```
+
+Rate limiting recomendado:
+- 3/h por IP y 3/h por email.
+
+#### 6.5.2 Confirmación
+- `POST /api/account/recovery/confirm`
+- Auth: no requerida; CSRF: no.
+- Body: `{ "token": string, "new_password": string }`.
+
+Validaciones y efectos:
+- Parsear el token y separar `token_id` y `secret`.
+- Buscar por `id = token_id` en O(1). Verificar `secret` contra `secret_hash`, que no esté expirado ni usado.
+- Validar política de `new_password` (igual a cambio en sesión).
+- Actualizar contraseña y marcar `used_at = now()`.
+- Invalidar otros tokens pendientes del mismo usuario.
+- No auto-login: no emitir `Set-Cookie`; el usuario deberá iniciar sesión manualmente.
+- Enviar correo “Tu contraseña fue restablecida”.
+
+Respuesta 200:
+```json
+{ "detail": "password reset ok", "code": "OK_PASSWORD_RESET" }
+```
+
+Errores (enriquecidos, sin filtrar existencia de usuarios):
+```json
+{
+  "detail": "recovery token expired or invalid",
+  "code": "ERR_RECOVERY_TOKEN_INVALID",
+  "reason": "expired" | "used" | "malformed" | "invalid"
+}
+```
+- 400 política no cumple → `ERR_PASSWORD_POLICY`.
+- 429 rate limit → `ERR_RATE_LIMITED`.
+
+## 7. Reglas transversales y de implementación
+- Autenticación: JWT en cookie `access_token` (HttpOnly; SameSite=Lax; `secure` según entorno).
+- CSRF: mutaciones autenticadas deben enviar header `X-CSRF-Token` con el valor de la cookie `csrf_token` (obtenida en `/api/csrf-init`).
+- Asegurar que los JWT incluyen el claim `iat` (issued-at) para aplicar invalidación global de sesiones.
+- Validación de sesión en cada request autenticada: si `password_changed_at > iat_del_token` → 401 y re-login. Alternativa equivalente (no adoptada): `session_version`.
+- Rate limiting: ver detalles por endpoint en secciones 6.3 y 6.5. Implementación esperada: almacén central (p.ej., Redis). La identidad por usuario proviene del JWT; si el JWT no decodifica → 401 antes de aplicar el limitador por usuario.
+- Mensajería neutra: `recovery/request` siempre responde 202 indistinguible.
+- Errores estándar: `{ "detail": string, "code": string }` y, donde aplica, `Retry-After` (seg).
+- Observabilidad: métricas de éxito/fallo en `recovery/request` y `recovery/confirm`, cambios de contraseña y rate limits disparados.
+
+## 8. Datos y modelos (DB)
+
+### 8.1 users (existente)
+- Nuevo campo: `password_changed_at TIMESTAMP NULL`.
+
+### 8.2 password_reset_tokens (nueva)
+- `id` (PK; igual a `token_id`).
+- `user_id` (FK `users.id`).
+- `secret_hash` (argon2id recomendado o bcrypt con costo alto).
+- `expires_at TIMESTAMP`.
+- `used_at TIMESTAMP NULL`.
+- `created_at TIMESTAMP`.
+- `request_ip VARCHAR(45) NULL`.
+- `request_user_agent TEXT NULL`.
+
+Índices: primario en `id`; secundarios en `(user_id)`, `(expires_at)`, `(used_at)`.
+
+Nota: no usar `UNIQUE` sobre el hash. Identificación y búsqueda por `id`.
+
+### 8.3 account_audit_log (recomendado)
+- `id` (PK), `user_id` (nullable para eventos no autenticados), `action` (enum texto), `ip`, `user_agent`, `meta JSONB`, `created_at TIMESTAMP`.
+- `action` ∈ { `password_changed`, `password_reset_requested`, `password_reset_confirmed`, `profile_updated` }.
+
+Cuándo registrar:
+- `password_reset_requested`: al crear el token (si email existe y verificado).
+- `password_reset_confirmed`: al consumir token y cambiar contraseña.
+- `password_changed`: al cambiarla en sesión.
+- `profile_updated`: al modificar `full_name`.
+
+Logs estructurados opcionales: emitir en JSON a stdout/archivo con los mismos campos para SIEM/observabilidad.
+
+## 9. Arquitectura por capas (propuesta)
+- Routers (`app/routers`): `account_profile.py`, `account_password.py`, `account_overview.py`, `account_recovery.py`.
+- Servicios (`app/services`): `profile_service.py`, `password_service.py`, `recovery_service.py`, `overview_service.py`.
+- CRUD (`app/crud`): `users.py`, `password_reset_tokens.py`; reusar CRUD de suscripciones existente.
+- Utilidades/infra: `security.py` (JWT/cookies, CSRF), `hashing.py` (bcrypt, hash de tokens), `mailer.py` (emails), `audit.py` (registro de eventos).
+- Schemas (`app/schemas`): shapes de request/response (sin lógica).
+- Migrations (Alembic): cambios de DB descritos en sección 15.
+
+## 10. Contratos de API (resumen definitivo)
+
+### 10.1 GET /api/account/overview
+- Auth requerida; 200 `{ user, subscription? }` | 401 `ERR_AUTH_REQUIRED`.
+
+### 10.2 GET/PATCH /api/account/profile
+- GET 200 `{ id, email, full_name, is_verified, created_at }`.
+- PATCH (CSRF) 200 con shape anterior (solo cambia `full_name`).
+- Errores: 401 `ERR_AUTH_REQUIRED`, 403 `ERR_CSRF_MISSING`, 422 `ERR_EMAIL_CHANGE_NOT_ALLOWED`, 400 `ERR_VALIDATION`.
+
+### 10.3 POST /api/account/password
+- Auth + CSRF.
+- Body: `{ current_password, new_password }`.
+- Efectos: verifica y actualiza; setea `password_changed_at`; rota JWT; email de aviso.
+- Errores: 401 `ERR_AUTH_REQUIRED` | 403 `ERR_CSRF_MISSING` | 401 `ERR_BAD_CREDENTIALS` | 400 `ERR_PASSWORD_POLICY` | 429 `ERR_RATE_LIMITED` (+ `Retry-After`).
+
+### 10.4 GET /api/subscriptions/my
+- 200 `{ active, end_at, ... }` | 404 `ERR_SUBSCRIPTION_NOT_FOUND` | 401 `ERR_AUTH_REQUIRED`.
+
+### 10.5 POST /api/subscriptions/cancel
+- Auth + CSRF.
+- 200 con el recurso actualizado; 401/403/404 según corresponda.
+
+### 10.6 POST /api/account/recovery/request
+- Siempre 202:
+```json
+{ "detail": "If the email exists, a link was sent", "code": "OK_RECOVERY_REQUESTED" }
+```
+- No revela existencia de usuarios. Aplica política `is_verified` y rate limits (3/h IP y 3/h email).
+
+### 10.7 POST /api/account/recovery/confirm
+- Body: `{ token, new_password }`.
+- 200 `{ "detail": "password reset ok", "code": "OK_PASSWORD_RESET" }`.
+- Errores:
+```json
+{
+  "detail": "recovery token expired or invalid",
+  "code": "ERR_RECOVERY_TOKEN_INVALID",
+  "reason": "expired" | "used" | "malformed" | "invalid"
+}
+```
+- 400 `ERR_PASSWORD_POLICY` | 429 `ERR_RATE_LIMITED`.
+
+## 11. Flujos (alto nivel)
+
+### 11.1 Cambio de contraseña (en sesión)
+- Front obtiene CSRF (`/api/csrf-init`) si no lo tiene.
+- Front envía `POST /api/account/password` con `current_password`, `new_password`, `X-CSRF-Token`.
+- Backend valida, actualiza hash, setea `password_changed_at`, rota cookie JWT, envía correo.
+- En requests posteriores, todos los JWT emitidos antes de `password_changed_at` son inválidos por regla `password_changed_at > iat` → 401.
+
+### 11.2 Recuperación de cuenta
+- Usuario envía `POST /api/account/recovery/request` con `email`.
+- Si el usuario existe y verificado: crear token `<token_id>.<secret>`, guardar `secret_hash` y metadatos; enviar email con URL de reset.
+- Usuario abre URL y el front manda `POST /api/account/recovery/confirm` con `token`, `new_password`.
+- Backend valida/consume token, cambia contraseña, no hace auto-login; email de aviso.
+
+### 11.3 Perfil (nombre)
+- `GET /api/account/profile` para poblar.
+- `PATCH /api/account/profile` con nuevo `full_name` + CSRF.
+
+## 12. Validaciones y mensajes
+- `full_name`: mismas reglas que hoy (longitud, caracteres permitidos, trim/normalización).
+- `new_password`: 8–128; ≥1 mayúscula, ≥1 minúscula, ≥1 dígito; no igual a la actual.
+- Mensajes estándar, consistentes y localizables.
+- Errores sensibles (token inválido/expirado) sin filtrar existencia de usuario; clasificación por `reason` en recovery/confirm.
+
+## 13. Criterios de aceptación (QA)
+- No existe endpoint para cambiar correo; ningún endpoint acepta `email` en updates.
+- Cambiar contraseña requiere `current_password` válido.
+- Tras cambio de contraseña en sesión, se rota la cookie JWT; tras recuperación, no hay auto-login (no `Set-Cookie`). En ambos casos, se aplica la regla de invalidación global por `password_changed_at > iat`.
+- `overview` devuelve usuario + suscripción en una sola respuesta.
+- `recovery/request` siempre responde 202 neutro; solo envía email si el usuario está verificado.
+- `recovery/confirm` con token válido cambia contraseña y marca `used_at`; reintentos dan `ERR_RECOVERY_TOKEN_INVALID` con `reason` adecuado.
+- Rate limits se cumplen: password (usuario 5/h, IP 20/h); recovery/request (IP 3/h, email 3/h).
+
+## 14. Configuración (env/vars)
+- `FRONTEND_BASE_URL` (para construir la URL de reset).
+- `RECOVERY_TOKEN_TTL_MIN` (por defecto 45).
+- `SECURE_COOKIES`, `COOKIE_DOMAIN` (existentes; respetar).
+- Parámetros de email (remitente, plantillas de “reset” y “password changed”).
+
+## 15. Migraciones y rollout (Alembic)
+- Add column `users.password_changed_at` (nullable).
+- Create table `password_reset_tokens` (según 8.2; sin UNIQUE en hash; PK en `id`).
+- Create table recomendada `account_audit_log` (según 8.3) si se habilita auditoría.
+- Rollback seguro: dropear tabla(s) nuevas y columna.
+
+## 16. Compatibilidad y no-regresiones
+- No se modifica `GET /api/users/me`, `/api/subscriptions/my`, `/api/subscriptions/cancel`, ni `/api/token`.
+- Intentos de cambiar `email` en PATCH profile → 422 explícito.
+- La confirmación de correo de registro queda intacta (frontend-driven, redirecciones actuales).
+ - Nota de producto (recuperación e `is_verified`): si un usuario no verificado solicita recuperación, percibe la misma UX (202 neutro). La vía oficial de activación de cuenta sigue siendo la verificación de correo del registro; tras verificar, la recuperación funcionará con normalidad.
+
+## 17. Telemetría y auditoría
+- Métricas mínimas: éxitos/fallos en `recovery/request` y `recovery/confirm`, cambios de contraseña (en sesión y por recuperación), rate limits disparados (por ruta y causa).
+- Auditoría (recomendada): ver 8.3.
+
+---
+
+## Anexo A: Mapeo de contratos (definitivo y ajustado)
+
+### A.1 Convenciones globales
+- Base URL: `/api`
+- Formato: JSON (`application/json; charset=utf-8`)
+- Fechas: ISO-8601 / RFC3339 en UTC (ej. `"2025-12-31T23:59:59Z"`)
+- Autenticación: JWT en cookie `access_token` (HttpOnly; SameSite=Lax; `secure` según configuración)
+- CSRF: mutaciones autenticadas deben enviar header `X-CSRF-Token` con el valor de la cookie `csrf_token`
+- Respuestas de error (estándar): `{ "detail": string, "code": string }`
+- Rate limiting: endpoints sensibles pueden responder 429 con `Retry-After` (seg) y cabeceras `X-RateLimit-*` si se exponen
+
+### A.2 Matriz de permisos (resumen)
+| Endpoint | Método | Auth | CSRF | Rate Limit |
+| --------------------------- | -----: | :--: | :--: | :-------------: |
+| `/account/overview` | GET | ✅ | ❌ | opcional |
+| `/account/profile` | GET | ✅ | ❌ | opcional |
+| `/account/profile` | PATCH | ✅ | ✅ | opcional |
+| `/account/password` | POST | ✅ | ✅ | ✅ (user 5/h; IP 20/h) |
+| `/subscriptions/my` | GET | ✅ | ❌ | opcional |
+| `/subscriptions/cancel` | POST | ✅ | ✅ | opcional |
+| `/account/recovery/request` | POST | ❌ | ❌ | ✅ (fuerte; 3/h IP; 3/h email) |
+| `/account/recovery/confirm` | POST | ❌ | ❌ | ✅ (moderado) |
+
+### A.3 Endpoints (detalle)
+
+1) Account Overview
+- `GET /api/account/overview` → 200 `{ user, subscription? }` | 401 `ERR_AUTH_REQUIRED`.
+
+2) Perfil (solo nombre)
+- `GET /api/account/profile` → 200 `{ id, email, full_name, is_verified, created_at }` | 401 `ERR_AUTH_REQUIRED`.
+- `PATCH /api/account/profile` (CSRF) → 200 con shape anterior (solo cambia `full_name`).
+- Errores: 403 `ERR_CSRF_MISSING` | 422 `ERR_EMAIL_CHANGE_NOT_ALLOWED` | 400 `ERR_VALIDATION`.
+
+3) Contraseña
+- `POST /api/account/password` (Auth + CSRF)
+  - Body: `{ "current_password": "OldPass123", "new_password": "NewPass123" }`
+  - Validaciones de `new_password`: 8–128; ≥1 mayúscula, ≥1 minúscula, ≥1 dígito; no igual a la actual
+  - Efectos: verifica `current_password`, actualiza hash, `password_changed_at = now()`, rota JWT, email de notificación
+  - Regla de sesión global: si `password_changed_at > iat_del_token` cualquier request → 401
+  - Rate limits: usuario 5/h; IP 20/h
+  - Errores: 401 `ERR_AUTH_REQUIRED` | 403 `ERR_CSRF_MISSING` | 401 `ERR_BAD_CREDENTIALS` | 400 `ERR_PASSWORD_POLICY` | 429 `ERR_RATE_LIMITED`
+
+4) Suscripción (reuso)
+- `GET /api/subscriptions/my` → 200 `{ active, end_at }` | 404 `ERR_SUBSCRIPTION_NOT_FOUND` | 401 `ERR_AUTH_REQUIRED`
+- `POST /api/subscriptions/cancel` (Auth + CSRF) → 200 con suscripción actualizada | 401/403/404 según corresponda
+
+5) Recuperación de cuenta
+
+5.1 Solicitud
+- `POST /api/account/recovery/request` (público)
+- Body: `{ "email": "u@x.com" }`
+- Comportamiento:
+  - Normalizar email
+  - Si existe y `is_verified = true`: generar token `<token_id>.<secret>`, guardar `id=token_id` + `secret_hash` + metadatos; TTL 45 min; enviar email con URL `FRONTEND_BASE_URL/reset-password?token=<token>`
+  - Si no existe o `is_verified = false`: no enviar correo
+  - Respuesta (siempre) 202 `{ "detail": "If the email exists, a link was sent", "code": "OK_RECOVERY_REQUESTED" }`
+- Rate limit: 3/h IP y 3/h email
+
+5.2 Confirmación
+- `POST /api/account/recovery/confirm` (público)
+- Body: `{ "token": "<token>", "new_password": "NewPass123" }`
+- Validaciones:
+  - Parsear token → `token_id` y `secret`
+  - Buscar por `id`, verificar `secret` vs `secret_hash`, no expirado, no usado
+  - Validar `new_password` (misma política)
+- Efectos:
+  - Cambiar contraseña, marcar `used_at`, invalidar otros tokens pendientes del usuario
+  - No auto-login; el usuario inicia sesión manualmente
+  - Email de notificación “Tu contraseña fue restablecida”
+- Respuesta 200 `{ "detail": "password reset ok", "code": "OK_PASSWORD_RESET" }`
+- Errores refinados:
+```json
+{
+  "detail": "recovery token expired or invalid",
+  "code": "ERR_RECOVERY_TOKEN_INVALID",
+  "reason": "expired" | "used" | "malformed" | "invalid"
+}
+```
+- 400 `ERR_PASSWORD_POLICY` | 429 `ERR_RATE_LIMITED`
+
+### A.4 Reglas transversales
+- Campos prohibidos: ningún endpoint del Panel acepta `email` para cambios.
+- Rotación de sesión: obligatoria tras cambio de contraseña en sesión; no auto-login en recuperación.
+- Mensajería neutra en `recovery/request`.
+- Auditoría recomendada: `password_changed`, `password_reset_requested`, `password_reset_confirmed`, `profile_updated` (con IP/UA/meta).
+- TTL de tokens de recuperación: 45 min por defecto (configurable).
+- Idempotencia: `recovery/request` es neutro; `recovery/confirm` es single-use.
+- Rate limit base (no modificado por Addenda): `/api/token` 10/min por IP (si aplica en el sistema actual).
+
+### A.5 Esquemas de request/response (referencia)
+- Tipos básicos:
+  - ID: entero positivo.
+  - Email: string conforme a RFC (tipo `EmailStr`).
+  - DateTime: string ISO-8601 (UTC con `Z`).
+  - Bool: `true|false`.
+
+- `AccountProfileRead`
+```json
+{
+  "id": "ID",
+  "email": "Email",
+  "full_name": "string",
+  "is_verified": "boolean",
+  "created_at": "DateTime"
+}
+```
+
+- `AccountProfileUpdate` (PATCH)
+```json
+{ "full_name": "string (opcional)" }
+```
+
+- `PasswordChangeRequest`
+```json
+{
+  "current_password": "string (1..128)",
+  "new_password": "string (8..128; ≥1 mayúscula, ≥1 minúscula, ≥1 dígito)"
+}
+```
+
+- `RecoveryRequest`
+```json
+{ "email": "Email" }
+```
+
+- `RecoveryConfirm`
+```json
+{
+  "token": "string", // token crudo recibido por email (<token_id>.<secret>)
+  "new_password": "string" // mismas reglas que PasswordChangeRequest
+}
+```
+
+- `Error` (base)
+```json
+{ "detail": "string", "code": "string" }
+```
+
+- `RecoveryConfirmError` (enriquecido por Addenda)
+```json
+{
+  "detail": "recovery token expired or invalid",
+  "code": "ERR_RECOVERY_TOKEN_INVALID",
+  "reason": "expired" | "used" | "malformed" | "invalid"
+}
+```
+
+- Cabeceras relacionadas con rate limit:
+  - `Retry-After`: segundos (cuando aplica 429 `ERR_RATE_LIMITED`).
+
